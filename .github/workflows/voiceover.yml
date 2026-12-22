@@ -1,0 +1,92 @@
+name: Make voiceover
+
+# Runs when you edit narration.txt, or by hand from the Actions tab.
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Video URL to download (leave blank to reuse assets/video.mp4 already in the repo)"
+        required: false
+        default: ""
+      voice_id:
+        description: "ElevenLabs voice ID (blank = repo variable ELEVENLABS_VOICE_ID, else George)"
+        required: false
+        default: ""
+  push:
+    paths:
+      - narration.txt
+
+permissions:
+  contents: write
+
+concurrency:
+  group: voiceover
+  cancel-in-progress: true
+
+jobs:
+  voiceover:
+    runs-on: ubuntu-latest
+    env:
+      VOICE_ID: ${{ inputs.voice_id || vars.ELEVENLABS_VOICE_ID || 'JBFqnCBsd6RMkjVDRZzb' }}
+      MODEL_ID: eleven_multilingual_v2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Download video
+        if: ${{ inputs.video_url != '' }}
+        env:
+          VIDEO_URL: ${{ inputs.video_url }}
+        run: |
+          mkdir -p assets
+          curl -sSfL "$VIDEO_URL" -o assets/video.mp4
+
+      - name: Check inputs
+        run: |
+          test -f assets/video.mp4 || { echo "::error::No assets/video.mp4. Run the workflow with a video_url, or commit the video."; exit 1; }
+          test -s narration.txt || { echo "::error::narration.txt is empty."; exit 1; }
+          if grep -q "REPLACE THIS" narration.txt; then echo "::error::narration.txt still has the placeholder text."; exit 1; fi
+          size=$(stat -c %s assets/video.mp4)
+          if [ "$size" -gt 95000000 ]; then echo "::error::Video is over 95 MB; GitHub rejects files over 100 MB."; exit 1; fi
+          echo "Narration: $(wc -m < narration.txt) characters (free plan: 10,000 credits a month)."
+
+      - name: Generate voiceover with ElevenLabs
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+        run: |
+          test -n "$ELEVENLABS_API_KEY" || { echo "::error::Add the ELEVENLABS_API_KEY repository secret."; exit 1; }
+          jq -n --rawfile text narration.txt --arg model "$MODEL_ID" '{text: $text, model_id: $model}' > "$RUNNER_TEMP/body.json"
+          if ! curl -sS --fail-with-body -X POST \
+              "https://api.elevenlabs.io/v1/text-to-speech/${VOICE_ID}?output_format=mp3_44100_128" \
+              -H "xi-api-key: ${ELEVENLABS_API_KEY}" \
+              -H "Content-Type: application/json" \
+              --data @"$RUNNER_TEMP/body.json" \
+              -o assets/voiceover.mp3; then
+            echo "ElevenLabs error:"; cat assets/voiceover.mp3; echo
+            rm -f assets/voiceover.mp3
+            exit 1
+          fi
+
+      - name: Merge voiceover into video
+        run: |
+          v=$(ffprobe -v error -show_entries format=duration -of csv=p=0 assets/video.mp4)
+          a=$(ffprobe -v error -show_entries format=duration -of csv=p=0 assets/voiceover.mp3)
+          echo "Video: ${v}s   Voiceover: ${a}s"
+          if awk "BEGIN{exit !($a > $v)}"; then
+            echo "::warning::Voiceover (${a}s) is longer than the video (${v}s) and will be cut off. Shorten narration.txt."
+          fi
+          # Replaces the video's own audio with the voiceover, padded with silence to the video's length.
+          ffmpeg -y -loglevel error -i assets/video.mp4 -i assets/voiceover.mp3 \
+            -filter_complex "[1:a]apad[vo]" \
+            -map 0:v -map "[vo]" -c:v copy -c:a aac -b:a 160k -shortest -movflags +faststart \
+            assets/video-narrated.mp4
+
+      - name: Commit to the site
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/video.mp4 assets/voiceover.mp3 assets/video-narrated.mp4
+          git commit -m "Update narrated video" || { echo "No changes to commit."; exit 0; }
+          git push
